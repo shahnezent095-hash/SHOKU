@@ -2,3 +2,7 @@ name = "shoku-sushi"
 pages_build_output_dir = "."
 compatibility_date = "2026-12-18"
 compatibility_flags = ["nodejs_compat"]
+
+[[hyperdrive]]
+binding = "HYPERDRIVE"
+id = "c65301f21bd34e1baf82e4c0282d42fe"
