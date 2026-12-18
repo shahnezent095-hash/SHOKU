@@ -10439,21 +10439,23 @@ async function dataKey(write = false) {
   return key;
 }
 __name(dataKey, "dataKey");
-function encryptCustomer(id, obj) {
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv("aes-256-gcm", encryptionKey(), iv);
-  cipher.setAAD(Buffer.from("customer:" + id));
-  const ciphertext = Buffer.concat([cipher.update(JSON.stringify(obj), "utf8"), cipher.final()]);
-  return Buffer.concat([iv, cipher.getAuthTag(), ciphertext]);
+async function encryptCustomer(id, obj) {
+  const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
+  const key = await globalThis.crypto.subtle.importKey("raw", encryptionKey(), "AES-GCM", false, ["encrypt"]);
+  const encrypted = Buffer.from(await globalThis.crypto.subtle.encrypt(
+    {name:"AES-GCM", iv, additionalData:Buffer.from("customer:" + id), tagLength:128},
+    key, Buffer.from(JSON.stringify(obj),"utf8")));
+  // Same stored format as the original Node crypto implementation: IV, tag, ciphertext.
+  return Buffer.concat([Buffer.from(iv), encrypted.subarray(-16), encrypted.subarray(0,-16)]);
 }
-__name(encryptCustomer, "encryptCustomer");
-function decryptCustomer(id, raw) {
-  const cipher = crypto.createDecipheriv("aes-256-gcm", encryptionKey(), raw.subarray(0, 12));
-  cipher.setAAD(Buffer.from("customer:" + id));
-  cipher.setAuthTag(raw.subarray(12, 28));
-  return JSON.parse(Buffer.concat([cipher.update(raw.subarray(28)), cipher.final()]).toString("utf8"));
+async function decryptCustomer(id, raw) {
+  const payload = Buffer.from(raw);
+  const key = await globalThis.crypto.subtle.importKey("raw", encryptionKey(), "AES-GCM", false, ["decrypt"]);
+  const plaintext = await globalThis.crypto.subtle.decrypt(
+    {name:"AES-GCM",iv:payload.subarray(0,12),additionalData:Buffer.from("customer:"+id),tagLength:128},
+    key, Buffer.concat([payload.subarray(28),payload.subarray(12,28)]));
+  return JSON.parse(Buffer.from(plaintext).toString("utf8"));
 }
-__name(decryptCustomer, "decryptCustomer");
 var defaults2 = {
   name: "SHOKU Restaurant",
   logo: "/logo.png",
@@ -10635,20 +10637,20 @@ async function menu(admin = false) {
   };
   if (admin) {
     await dataKey();
-    result.orders = (await rows("SELECT id,createdAt,status,receipt,customer FROM orders ORDER BY id DESC")).map(readOrder);
+    result.orders = await Promise.all((await rows("SELECT id,createdAt,status,receipt,customer FROM orders ORDER BY id DESC")).map(readOrder));
   }
   return result;
 }
 __name(menu, "menu");
 var numberFor = /* @__PURE__ */ __name((id) => "SH-" + String(id).padStart(4, "0"), "numberFor");
-function readOrder({ id, createdAt, status, receipt, customer }) {
+async function readOrder({ id, createdAt, status, receipt, customer }) {
   const { business, whatsapp, ...totals } = JSON.parse(receipt);
-  return { id, number: numberFor(id), createdAt, status, ...totals, ...decryptCustomer(id, customer) };
+  return { id, number: numberFor(id), createdAt, status, ...totals, ...await decryptCustomer(id, customer) };
 }
 __name(readOrder, "readOrder");
 var amount = /* @__PURE__ */ __name((n) => String(n).replace(".", ",") + " \u20BD", "amount");
-function orderResult({ id, receipt, customer }) {
-  const o = { ...JSON.parse(receipt), ...decryptCustomer(id, customer) };
+async function orderResult({ id, receipt, customer }, validatedCustomer) {
+  const o = { ...JSON.parse(receipt), ...(validatedCustomer ?? await decryptCustomer(id, customer)) };
   const delivery = o.method === "delivery";
   const pending = delivery && o.deliveryFee === null;
   const number = numberFor(id);
@@ -10674,18 +10676,21 @@ function orderResult({ id, receipt, customer }) {
 }
 __name(orderResult, "orderResult");
 async function placeOrder(data) {
+  runtime.getStore().orderStage = "key";
   await dataKey(true);
   const { requestId, method } = data;
   check(
     typeof requestId === "string" && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(requestId),
     "\u041E\u0431\u043D\u043E\u0432\u0438\u0442\u0435 \u0441\u0442\u0440\u0430\u043D\u0438\u0446\u0443 \u0437\u0430\u043A\u0430\u0437\u0430."
   );
+  runtime.getStore().orderStage = "previous-order";
   const fingerprint = crypto.createHmac("sha256", encryptionKey()).update(JSON.stringify(data)).digest("hex");
   const previous = await get("SELECT id,fingerprint,receipt,customer FROM orders WHERE requestId=?", requestId);
   if (previous) {
     check(previous.fingerprint === fingerprint, "\u0417\u0430\u044F\u0432\u043A\u0430 \u0441 \u044D\u0442\u0438\u043C \u043D\u043E\u043C\u0435\u0440\u043E\u043C \u0443\u0436\u0435 \u043E\u0442\u043F\u0440\u0430\u0432\u043B\u0435\u043D\u0430.", 409);
     return orderResult(previous);
   }
+  runtime.getStore().orderStage = "validation";
   const s = await settings();
   check(isOpen(s), "\u0421\u0435\u0439\u0447\u0430\u0441 \u043C\u044B \u043D\u0435 \u043F\u0440\u0438\u043D\u0438\u043C\u0430\u0435\u043C \u0437\u0430\u043A\u0430\u0437\u044B. \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u0440\u0430\u0441\u043F\u0438\u0441\u0430\u043D\u0438\u0435 \u0440\u0435\u0441\u0442\u043E\u0440\u0430\u043D\u0430.", 409);
   check(method === "delivery" || method === "pickup", "\u0423\u043A\u0430\u0436\u0438\u0442\u0435 \u0441\u043F\u043E\u0441\u043E\u0431 \u043F\u043E\u043B\u0443\u0447\u0435\u043D\u0438\u044F.");
@@ -10724,11 +10729,15 @@ async function placeOrder(data) {
     409
   );
   const receipt = JSON.stringify({ business: s.name, whatsapp: s.whatsapp, method, items, subtotal: subtotal / 100, deliveryFee, gift, total });
+  runtime.getStore().orderStage = "insert-order";
   const id = (await run(`INSERT INTO orders(createdAt,status,requestId,fingerprint,receipt,customer)
     VALUES(?,?,?,?,?,decode('','hex'))`, (/* @__PURE__ */ new Date()).toISOString(), statuses[0], requestId, fingerprint, receipt)).lastInsertRowid;
-  const encrypted = encryptCustomer(id, customer);
-  await run("UPDATE orders SET customer=? WHERE id=?", encrypted, id);
-  return orderResult({ id, receipt, customer: encrypted });
+  runtime.getStore().orderStage = "encrypt-order";
+  const encrypted = await encryptCustomer(id, customer);
+  runtime.getStore().orderStage = "save-encrypted-order";
+  await run("UPDATE orders SET customer=decode(?,'hex') WHERE id=?", encrypted.toString("hex"), id);
+  runtime.getStore().orderStage = "build-whatsapp-link";
+  return orderResult({ id, receipt, customer: encrypted }, customer);
 }
 __name(placeOrder, "placeOrder");
 async function changeStatus(id, status) {
@@ -10908,7 +10917,7 @@ async function persistentLimit(scope, ip, max, sec) {
   const key = "rate:" + windowEnd + ":" + sha256(scope + ":" + ip);
   const value = await transaction(async () => {
     const r = await get("INSERT INTO meta(key,value) VALUES(?, '1') ON CONFLICT(key) DO UPDATE SET value=(meta.value::integer+1)::text RETURNING value", key);
-    if (Number(r.value) === 1) await run("DELETE FROM meta WHERE key LIKE 'rate:%' AND split_part(key,':',2)::bigint<?", now() - 86400);
+    if (Number(r.value) === 1) await run("DELETE FROM meta WHERE key LIKE 'rate:%' AND CASE WHEN key LIKE 'rate:%' AND split_part(key,':',2) ~ '^[0-9]+$' THEN split_part(key,':',2)::bigint ELSE NULL END<?", now() - 86400);
     return Number(r.value);
   }, true, false);
   check(value <= max, "\u0421\u043B\u0438\u0448\u043A\u043E\u043C \u043C\u043D\u043E\u0433\u043E \u0437\u0430\u043F\u0440\u043E\u0441\u043E\u0432. \u041F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u0435 \u043F\u043E\u0437\u0436\u0435.", 429);
@@ -11029,9 +11038,12 @@ async function api(req, res, route, ip) {
   }
   if (method === "POST" && route === "/api/orders") {
     limit("orders:" + ip, 20, 5 * 60);
-    await persistentLimit("orders", ip, 20, 300);
+    runtime.getStore().orderStage = "read-request";
     const data2 = await bodyJson(req, 64 * 1024);
-    return transaction(() => placeOrder(data2), true);
+    runtime.getStore().orderStage = "rate-limit";
+    await persistentLimit("orders", ip, 20, 300);
+    runtime.getStore().orderStage = "begin-order";
+    return transaction(async () => { const result = await placeOrder(data2); runtime.getStore().orderStage = "commit-order"; return result; }, true);
   }
   await transaction(() => requireAdmin(req));
   if (method === "POST" && route === "/api/logout") {
@@ -11109,7 +11121,7 @@ async function handle(request) {
     }
   } catch (err) {
     res.removeHeader("Set-Cookie");
-    if (!(err instanceof HttpError)) console.error("Request failed:", err.code || err.name);
+    if (!(err instanceof HttpError)) console.error("Request failed:", runtime.getStore()?.orderStage || "other", err.code || err.name);
     const known = err instanceof HttpError;
     json(res, known ? err.status : 500, { error: known ? err.message : "\u041E\u0448\u0438\u0431\u043A\u0430 \u0441\u0435\u0440\u0432\u0435\u0440\u0430. \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u0435 \u043A \u0431\u0430\u0437\u0435." });
   }
